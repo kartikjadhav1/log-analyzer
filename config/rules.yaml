@@ -1,0 +1,202 @@
+# config/rules.yaml
+# ------------------
+# Detection rules for the rule-based engine (Phase 2).
+# Each rule maps to a category + a suggested fix.
+#
+# Format:
+#   - id:        unique rule identifier
+#     pattern:   Python regex (case-insensitive)
+#     category:  one of: network, database, memory, permissions,
+#                        timeout, disk, auth, dependency, unknown
+#     severity:  WARNING or ERROR
+#     message:   human-readable description of the issue
+#     suggestion: actionable fix for the SRE/DevOps engineer
+
+rules:
+
+  # --- Network ---
+  - id: net_connection_refused
+    pattern: "connection refused"
+    category: network
+    severity: ERROR
+    message: "Connection refused — target service is unreachable"
+    suggestion: |
+      1. Check if the target service is running: `systemctl status <service>`
+      2. Verify the port is open: `ss -tlnp | grep <port>`
+      3. Check firewall rules: `iptables -L` or `ufw status`
+      4. Confirm the host/port in your config matches the running service
+
+  - id: net_timeout
+    pattern: "(connection timed out|read timeout|write timeout|deadline exceeded)"
+    category: timeout
+    severity: ERROR
+    message: "Network timeout — slow or unreachable upstream"
+    suggestion: |
+      1. Increase timeout values in your config if the upstream is legitimately slow
+      2. Check network latency: `ping <host>` or `traceroute <host>`
+      3. Look for packet loss: `mtr <host>`
+      4. Consider adding a circuit breaker if this happens frequently
+
+  - id: net_dns_failure
+    pattern: "(name or service not known|dns resolution failed|no such host)"
+    category: network
+    severity: ERROR
+    message: "DNS resolution failure"
+    suggestion: |
+      1. Verify DNS with: `dig <hostname>` or `nslookup <hostname>`
+      2. Check /etc/resolv.conf for correct nameservers
+      3. In Docker/K8s: ensure the DNS service (CoreDNS) is running
+
+  # --- Database ---
+  - id: db_connection_pool
+    pattern: "(too many connections|connection pool exhausted|max_connections)"
+    category: database
+    severity: ERROR
+    message: "Database connection pool exhausted"
+    suggestion: |
+      1. Check current connections: `SELECT count(*) FROM pg_stat_activity;`
+      2. Identify long-running queries: `SELECT * FROM pg_stat_activity WHERE state = 'active';`
+      3. Increase pool size in your DB config (but verify the DB can handle it)
+      4. Consider using PgBouncer for connection pooling
+
+  - id: db_deadlock
+    pattern: "(deadlock detected|deadlock found)"
+    category: database
+    severity: ERROR
+    message: "Database deadlock detected"
+    suggestion: |
+      1. Review transaction ordering — ensure all transactions acquire locks in the same order
+      2. Enable deadlock logging in Postgres: `log_lock_waits = on`
+      3. Shorten transaction durations — commit/rollback faster
+      4. Consider using SELECT FOR UPDATE SKIP LOCKED for queue-like patterns
+
+  - id: db_query_slow
+    pattern: "(slow query|query took|execution time.*ms)"
+    category: database
+    severity: WARNING
+    message: "Slow database query detected"
+    suggestion: |
+      1. Run EXPLAIN ANALYZE on the query
+      2. Check for missing indexes
+      3. Look for N+1 query patterns in the application code
+      4. Consider query caching for read-heavy queries
+
+  # --- Memory ---
+  - id: mem_oom
+    pattern: "(out of memory|oom killer|cannot allocate memory|killed process)"
+    category: memory
+    severity: CRITICAL
+    message: "Out of memory — process killed or at risk"
+    suggestion: |
+      1. Check memory usage: `free -h` and `top` or `htop`
+      2. Identify the memory consumer: `ps aux --sort=-%mem | head`
+      3. Review application heap settings (e.g. JVM -Xmx, Node --max-old-space-size)
+      4. Check for memory leaks with a profiler
+      5. Consider adding swap (short-term), upgrading instance size, or horizontal scaling
+
+  - id: mem_heap_space
+    pattern: "(java.lang.OutOfMemoryError|heap space|gc overhead limit)"
+    category: memory
+    severity: CRITICAL
+    message: "JVM heap exhausted"
+    suggestion: |
+      1. Increase heap: add/adjust -Xmx flag
+      2. Analyze heap dump: `jmap -dump:format=b,file=heap.hprof <pid>`
+      3. Use VisualVM or Eclipse MAT to find the leak
+      4. Check for unbounded caches or collections in the application
+
+  # --- Permissions ---
+  - id: perm_denied
+    pattern: "(permission denied|access denied|operation not permitted)"
+    category: permissions
+    severity: ERROR
+    message: "Permission denied — filesystem or OS permission issue"
+    suggestion: |
+      1. Check file/directory permissions: `ls -la <path>`
+      2. Check process ownership: `ps aux | grep <process>`
+      3. Fix ownership: `chown <user>:<group> <path>`
+      4. Fix permissions: `chmod 644 <file>` or `chmod 755 <directory>`
+      5. Check SELinux/AppArmor if on a hardened system
+
+  - id: perm_auth_failure
+    pattern: "(authentication failed|invalid credentials|401 unauthorized|403 forbidden)"
+    category: auth
+    severity: WARNING
+    message: "Authentication or authorization failure"
+    suggestion: |
+      1. Verify credentials/API keys are correct and not expired
+      2. Check if the account is locked: review IAM/user management console
+      3. Confirm the service role has the required permissions
+      4. Rotate credentials if this is unexpected — could indicate a breach attempt
+
+  # --- Disk ---
+  - id: disk_full
+    pattern: "(no space left on device|disk full|disk quota exceeded)"
+    category: disk
+    severity: CRITICAL
+    message: "Disk full — writes will fail"
+    suggestion: |
+      1. Check disk usage: `df -h` and `du -sh /* | sort -rh | head`
+      2. Find large files: `find / -size +1G -type f`
+      3. Clear old logs: `journalctl --vacuum-time=7d`
+      4. Clear Docker artifacts: `docker system prune -a`
+      5. Set up log rotation if not already configured
+
+  # --- Dependencies ---
+  - id: dep_import_error
+    pattern: "(modulenotfounderror|importerror|cannot find module|no module named)"
+    category: dependency
+    severity: ERROR
+    message: "Missing dependency or import error"
+    suggestion: |
+      1. Check if the package is installed: `pip list | grep <package>`
+      2. Install it: `pip install <package>`
+      3. Verify you're in the correct virtual environment: `which python`
+      4. For Node.js: `npm install` or check package.json
+
+# ---------------------------------------------------------------------------
+# Thresholds for anomaly detection (Phase 2)
+# ---------------------------------------------------------------------------
+thresholds:
+  # Number of ERROR-level events in this many seconds to trigger a burst alert
+  error_burst_count: 10
+  error_burst_window_seconds: 60
+
+  # Number of identical messages in a window before we suppress duplicates
+  dedup_window_seconds: 30
+  dedup_max_occurrences: 3
+
+# ---------------------------------------------------------------------------
+# Alerting configuration (Phase 4)
+# ---------------------------------------------------------------------------
+alerting:
+  console:
+    enabled: true
+    min_level: WARNING     # Only alert on WARNING and above
+
+  email:
+    enabled: false
+    smtp_host: "smtp.gmail.com"
+    smtp_port: 587
+    from_address: "alerts@yourcompany.com"
+    to_addresses:
+      - "oncall@yourcompany.com"
+    min_level: ERROR
+
+  slack:
+    enabled: false
+    webhook_url: ""        # Set via env var: LOGIQ_SLACK_WEBHOOK
+    channel: "#alerts"
+    min_level: ERROR
+
+# ---------------------------------------------------------------------------
+# LLM configuration (Phase 3)
+# ---------------------------------------------------------------------------
+llm:
+  provider: "anthropic"    # or "openai", "ollama" (local)
+  model: "claude-haiku-4-5-20251001"  # Fast + cheap for real-time suggestions
+  max_tokens: 300
+  temperature: 0.2         # Low temp = deterministic, consistent suggestions
+  enabled: true
+  # Only call LLM if no rule matched AND the level is ERROR or CRITICAL
+  fallback_only: true
